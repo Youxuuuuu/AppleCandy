@@ -1495,6 +1495,7 @@ function preview(item,editing=false){
  const error=coverErrors.get(item)
  if(error==='visitor')return '平台要求验证<br>点击上传封面'
  if(error==='auth')return '请重新登录<br>或上传封面'
+ if(error==='helper')return '云端未取到<br>本机服务未连通'
  return item.url?'未取到封面<br>点击上传':'自动封面'
 }
 const coverErrors=new WeakMap()
@@ -1687,6 +1688,25 @@ let role='guest',version=-1,busy=false,loadingBook=false,artURL='',session=null
 const allowed=()=>role!=='guest'&&version>0
 async function cloudCover(url){
  if(!allowed())throw Error('auth')
+ try{return await remoteCover(url)}
+ catch(error){
+  if(error.message==='auth'||error.message==='visitor')throw error
+  // Never forward the Supabase session to the optional desktop helper.
+  const r=await fetch('http://127.0.0.1:17946/cover',{
+   method:'POST',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({url}),
+   signal:AbortSignal.timeout(17000)
+  }).catch(()=>{throw Error('helper')})
+  if(!r.ok)throw Error(r.status===422?'visitor':'no_cover')
+  const src=await r.text()
+  if(!picture(src))throw Error('no_cover')
+  const image=new Image()
+  image.src=src
+  await image.decode()
+  return src
+ }
+}
+async function remoteCover(url){
  const {data:{session:current}}=await client.auth.getSession()
  if(!current)throw Error('auth')
  const r=await fetch(cfg.url+'/functions/v1/diary-cover',{
