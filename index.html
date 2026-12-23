@@ -1342,18 +1342,46 @@ function edit(i,d){
    const remove='<button type="button" class="remove" aria-label="移除附件" data-remove="'+j+'">×</button>'
    const img=item.type==='video'?preview(item,true):'<img alt="预览" src="'+esc(item.src)+'">'
    return item.type==='image'?'<div class="tile">'+img+''+remove+'</div>':
-    '<div class="clip"><button type="button" class="cover" title="自动获取封面，也可以点击更换" data-cover="'+j+'">'+img+'</button><label>视频原链接<input type="url" required placeholder="https://" data-url="'+j+'" value="'+esc(item.url)+'"></label>'+remove+'</div>'
+    '<div class="clip"><button type="button" class="cover" title="自动获取封面，也可以点击更换" data-cover="'+j+'">'+img+'</button><label>视频原链接<input type="url" required placeholder="粘贴链接或封面截图" data-url="'+j+'" value="'+esc(item.url)+'"></label>'+remove+'</div>'
   }).join('')
  }
- refresh()
  const timers=new Map()
+ refresh()
+ function updateCover(item){
+  const currentBox=()=>files.querySelector('[data-cover="'+items.indexOf(item)+'"]')
+  const box=currentBox()
+  if(!box?.isConnected)return
+  box.textContent='解析中…'
+  resolveCover(item).then(()=>{
+   const target=currentBox()
+   if(target?.isConnected)target.innerHTML=preview(item,true)
+  })
+ }
+ for(const item of items){
+  if(item.type==='video'&&!item.src&&!item.custom&&supported(item.url)){
+   updateCover(item)
+  }
+ }
+ files.onpaste=async e=>{
+  const image=Array.from(e.clipboardData.files).find(f=>f.type.startsWith('image/'))
+  if(!image||!e.target.matches('[data-url]'))return
+  e.preventDefault()
+  const item=items[e.target.dataset.url]
+  loading=true
+  try{item.src=await readImage(image);item.custom=true;refresh()}
+  catch{alert('无法读取粘贴的图片，请点击封面上传。')}
+  finally{loading=false}
+ }
  files.oninput=e=>{
   const item=items[e.target.dataset.url],box=e.target.closest('.clip').querySelector('.cover')
-  item.url=e.target.value.trim()
+  const raw=e.target.value.trim().replace(/\\([:.])/g,'$1')
+  item.url=raw.match(/^\[[^\]]*\]\((https?:\/\/[^\s]+)\)$/i)?.[1]||raw.match(/https?:\/\/[^\s<>]+/i)?.[0]?.replace(/[，。！）]+$/,'')||raw
+  e.target.value=item.url
   if(!item.custom)item.src=''
   clearTimeout(timers.get(item))
   box.textContent='解析中…'
-  timers.set(item,setTimeout(()=>resolveCover(item,box),400))
+  coverErrors.delete(item)
+  timers.set(item,setTimeout(()=>{timers.delete(item);updateCover(item)},400))
  }
  files.onclick=e=>{
   const b=e.target.closest('button');if(!b)return
@@ -1401,7 +1429,17 @@ function edit(i,d){
   if(!z.title.trim())return alert('请输入标题')
   z.date=start?start+(end&&end!==start?'至'+end:''):approx||'日期待补'
   z.id=x.id||crypto.randomUUID();z.media=items
-  await Promise.all(items.filter(v=>v.type==="video"&&!v.src).map(v=>resolveCover(v)))
+  const submit=form.querySelector('[type=submit]')
+  if(submit.disabled)return
+  submit.disabled=true
+  const text=submit.textContent
+  submit.textContent='正在保存…'
+  try{
+   await Promise.all(items.filter(v=>v.type==="video"&&!v.src&&!v.custom&&!coverErrors.has(v)).map(v=>{
+    clearTimeout(timers.get(v));return resolveCover(v)
+   }))
+  }finally{submit.disabled=false;submit.textContent=text}
+  if(!form.isConnected||!$('modal').open)return
   if(!start&&/^\d{4}-\d\d-\d\d/.test(z.date))return alert('确切日期请使用日期选择器填写')
   if(!await commit('put',()=>prepare(z),i<0?null:x))return
   if(start&&!listing){
@@ -1429,6 +1467,9 @@ function threads(d,all){
   return '<i aria-hidden="true" class="thread '+(a===d?'start':b===d?'end':'')+'" title="'+esc(x.title)+'" style="--lane:'+lane+';--thread:'+['#d79bb6','#90b7d9','#96c7b6','#c1a2d5'][lane%4]+'"></i>'
  }).join('')
 }
+function supported(url){
+ try{return /(^|\.)(bilibili\.com|b23\.tv|xhslink\.com|xiaohongshu\.com|douyin\.com|iesdouyin\.com|weibo\.com|weibo\.cn)$/i.test(new URL(url).hostname)}catch{return false}
+}
 function videoInfo(url){
  try{
   const u=new URL(url),h=u.hostname.replace(/^(www|m)\./,'')
@@ -1450,14 +1491,31 @@ function preview(item,editing=false){
  if(src)return '<img referrerpolicy="no-referrer" alt="视频封面" src="'+esc(src)+'" onerror="this.hidden=true;this.parentElement.classList.add(\'missing\')">'
  if(info.stream)return '<video preload="metadata" muted playsinline src="'+esc(item.url.split('#')[0])+'#t=0.2"></video>'
 
- return editing?(item.url?'暂无封面<br>可直接保存':'自动封面'):''
+ if(!editing)return ''
+ const error=coverErrors.get(item)
+ if(error==='visitor')return '平台要求验证<br>点击上传封面'
+ if(error==='auth')return '请重新登录<br>或上传封面'
+ return item.url?'未取到封面<br>点击上传':'自动封面'
 }
+const coverErrors=new WeakMap()
 // LOCAL-BEGIN
 const resolving=new Map()
 async function findCover(url){
  const info=videoInfo(url)
  if(info.src)return info.src
  if(bundled(url))return bundled(url)
+ if(supported(url))return cloudCover(url)
+ if(info.stream)return ''
+ const opts={credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(3500)}
+ const get=async path=>{
+  const r=await fetch(path,opts)
+  if(!r.ok)throw Error()
+  return r
+ }
+ if(info.bili){
+  const json=await (await get('https://api.bilibili.com/x/web-interface/view?'+info.bili)).json()
+  return json.data?.pic?.replace(/^http:/,'https:')
+ }
  if(info.embed)return (await (await get(info.embed)).json()).thumbnail_url
  if(info.page){
   const r=await get(url)
@@ -1469,15 +1527,16 @@ async function findCover(url){
  }
  return ''
 }
-async function resolveCover(item,box){
+async function resolveCover(item){
  const url=item.url
  if(web(url)&&!item.custom){
-  if(!resolving.has(url))resolving.set(url,findCover(url).catch(()=>'').finally(()=>resolving.delete(url)))
-  const src=await resolving.get(url)
+  if(!resolving.has(url))resolving.set(url,findCover(url).finally(()=>resolving.delete(url)))
+  let src=''
+  try{src=await resolving.get(url);if(item.url===url)coverErrors.delete(item)}
+  catch(e){if(item.url===url)coverErrors.set(item,e.message)}
   if(item.url!==url||item.custom)return
   item.src=picture(src)||/^https:\/\//i.test(src)?src:''
  }
- if(box?.isConnected)box.innerHTML=preview(item,true)
 }
 // LOCAL-END
 const lessMotion=matchMedia('(prefers-reduced-motion: reduce)')
@@ -1626,6 +1685,21 @@ const connected=/^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(cfg.url)&&/^sb_publi
 const client=connected?window.supabase.createClient(cfg.url,cfg.publishableKey,{auth:{detectSessionInUrl:false}}):null
 let role='guest',version=-1,busy=false,loadingBook=false,artURL='',session=null
 const allowed=()=>role!=='guest'&&version>0
+async function cloudCover(url){
+ if(!allowed())throw Error('auth')
+ const {data:{session:current}}=await client.auth.getSession()
+ if(!current)throw Error('auth')
+ const r=await fetch(cfg.url+'/functions/v1/diary-cover',{
+  method:'POST',redirect:'error',referrerPolicy:'no-referrer',
+  headers:{'Content-Type':'application/json',apikey:cfg.publishableKey,Authorization:'Bearer '+current.access_token},
+  body:JSON.stringify({url}),signal:AbortSignal.timeout(22000)
+ })
+ if(!r.ok){
+  const result=await r.json().catch(()=>({}))
+  throw Error(result.code==='visitor'?'visitor':[401,403].includes(r.status)?'auth':'no_cover')
+ }
+ return readImage(await r.blob())
+}
 const bucket='lutao-media'
 const asset=src=>typeof src==='string'&&src.startsWith(cfg.url+'/storage/v1/object/public/'+bucket+'/')
 function syncControls(){
